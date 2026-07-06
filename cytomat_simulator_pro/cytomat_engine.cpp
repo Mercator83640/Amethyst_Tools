@@ -315,7 +315,7 @@ quint8 CytomatEngine::validateMotion(const ParsedCommand& cmd) const
     case CommandType::MvSt:
         if (m_state.handlerOccupied)
             return ERR_HANDLER_OCCUPIED;
-        if (m_state.transferOccupied)
+        if (!m_ignoreTransferChecksForMvTs && m_state.transferOccupied)
             return ERR_TRANSFER_OCCUPIED;
         if (!m_state.locations[cmd.location])
             return ERR_UNKNOWN_LOCATION;
