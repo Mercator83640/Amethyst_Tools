@@ -17,6 +17,11 @@
 #include <QSerialPortInfo>
 #include <QMessageBox>
 #include <QStatusBar>
+#include <QCheckBox>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QTableWidget>
+#include <QHeaderView>
 #include <cmath>
 
 // ─── Palette ─────────────────────────────────────────────────────────────────
@@ -68,16 +73,24 @@ SimWindow::SimWindow(QWidget *parent)
 {
     setStyleSheet(SS);
     setWindowTitle("LiCONiC StoreX  –  Simulateur  (V073)");
-    resize(900, 680);
+    resize(1200, 860);
     buildUi();
     setRunningState(false);
 
     connect(m_sim, &StorexImulator::stateChanged,    this, &SimWindow::onStateChanged);
+    connect(m_sim, &StorexImulator::inventoryChanged,this, &SimWindow::onInventoryChanged);
     connect(m_sim, &StorexImulator::logMessage,      this, &SimWindow::onLog);
 
     // Timer variations environnement (dérive lente, ±0.1°C toutes les 3s)
     m_envTimer->setInterval(3000);
     connect(m_envTimer, &QTimer::timeout, this, &SimWindow::onEnvironmentTick);
+
+    // Géométrie enregistrée (défaut : valeurs d'origine du simulateur, 2 × 22)
+    {
+        QSettings st("ADRETEK", "LiconicSimulator");
+        m_sim->setGeometry(st.value("geometry/levelsPerStacker", m_sim->levelsPerStacker()).toInt(),
+                           st.value("geometry/stackerCount",     m_sim->stackerCount()).toInt());
+    }
 }
 
 SimWindow::~SimWindow() {}
@@ -97,7 +110,7 @@ void SimWindow::buildUi()
     m_log->setReadOnly(true);
     m_log->document()->setMaximumBlockCount(1500);
     split->addWidget(m_log);
-    split->setSizes({480, 200});
+    split->setSizes({700, 160});
 
     QVBoxLayout *vMain = new QVBoxLayout(top);
     vMain->setSpacing(8);
@@ -125,6 +138,44 @@ void SimWindow::buildUi()
     connect(m_btnStart,  &QPushButton::clicked, this, &SimWindow::onStartClicked);
     connect(m_btnStop,   &QPushButton::clicked, this, &SimWindow::onStopClicked);
 
+    // ── Géométrie simulée + station de transfert ─────────────────────────
+    // DM29 = nombre de cassettes (hôtels), DM25 = niveaux (nests) par cassette.
+    // Le contrôleur lit ces deux valeurs à la connexion : le reconnecter après
+    // un changement.
+    QGroupBox *gbGeo = new QGroupBox("Géométrie simulée");
+    QHBoxLayout *lGeo = new QHBoxLayout(gbGeo);
+
+    m_spStackers = new QSpinBox; m_spStackers->setObjectName("spStackers");
+    m_spStackers->setRange(1, 99);
+    m_spLevels   = new QSpinBox; m_spLevels->setObjectName("spLevels");
+    m_spLevels->setRange(1, 200);
+    m_lblCapacity = new QLabel;
+    m_lblCapacity->setStyleSheet("color:#aad4f5; font-weight:bold;");
+    m_chkXfer = new QCheckBox("Plaque sur la station de transfert (RD 1813)");
+    m_chkXfer->setObjectName("chkXfer");
+    // Case bien visible sur le fond sombre : verte = plaque présente
+    m_chkXfer->setStyleSheet(
+        "QCheckBox::indicator { width:14px; height:14px; border:1px solid #888;"
+        " border-radius:3px; background:#16213e; }"
+        "QCheckBox::indicator:checked { background:#44ff44; border-color:#44ff44; }");
+    m_chkXfer->setToolTip("Cochée à la fin d'un Export, décochée à la fin d'un Import.\n"
+                          "Décochez-la pour simuler le robot qui emporte la plaque.");
+
+    lGeo->addWidget(new QLabel("Hotels (DM29) :"));
+    lGeo->addWidget(m_spStackers);
+    lGeo->addSpacing(12);
+    lGeo->addWidget(new QLabel("Nests par hotel (DM25) :"));
+    lGeo->addWidget(m_spLevels);
+    lGeo->addSpacing(12);
+    lGeo->addWidget(m_lblCapacity);
+    lGeo->addStretch();
+    lGeo->addWidget(m_chkXfer);
+    vMain->addWidget(gbGeo);
+
+    connect(m_spStackers, QOverload<int>::of(&QSpinBox::valueChanged), this, &SimWindow::onGeometryEdited);
+    connect(m_spLevels,   QOverload<int>::of(&QSpinBox::valueChanged), this, &SimWindow::onGeometryEdited);
+    connect(m_chkXfer,    &QCheckBox::toggled,                         this, &SimWindow::onXferToggled);
+
     // ── Zone centrale : état + environnement ─────────────────────────────
     QHBoxLayout *lCenter = new QHBoxLayout;
     vMain->addLayout(lCenter, 1);
@@ -146,13 +197,14 @@ void SimWindow::buildUi()
     m_lblComm       = addRow(1, "Session comm :");
     m_lblHandling   = addRow(2, "Handling actif :");
     m_lblShaker     = addRow(3, "Shaker :");
-    m_lblSlot       = addRow(4, "Slot courant (DM0) :");
-    m_lblLevel      = addRow(5, "Niveau courant (DM5) :");
+    m_lblSlot       = addRow(4, "Hotel courant (DM0) :");
+    m_lblLevel      = addRow(5, "Nest courant (DM5) :");
     m_lblCurrentOp  = addRow(6, "Opération en cours :");
     m_lblErrCode    = addRow(7, "Code erreur (DM200) :");
+    m_lblShovel     = addRow(8, "Pelle (1812) :");
 
     m_lblCurrentOp->setStyleSheet("color:#f0a500;");
-    lState->setRowStretch(8, 1);
+    lState->setRowStretch(9, 1);
     lCenter->addWidget(gbState, 2);
 
     // ── Panneau environnement ─────────────────────────────────────────────
@@ -194,6 +246,46 @@ void SimWindow::buildUi()
     connect(btnApplyEnv, &QPushButton::clicked, this, &SimWindow::onEnvEditFinished);
 
     lCenter->addWidget(gbEnv, 3);
+
+    // ── Panneau inventaire ────────────────────────────────────────────────
+    // Une colonne par cassette, niveau 1 en bas comme sur la machine.
+    // Case pleine = plaque présente ; un clic pose ou retire la plaque.
+    QGroupBox *gbInv = new QGroupBox("Inventaire (clic = poser / retirer une plaque)");
+    QVBoxLayout *lInv = new QVBoxLayout(gbInv);
+
+    m_tblInv = new QTableWidget;
+    m_tblInv->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_tblInv->setSelectionMode(QAbstractItemView::NoSelection);
+    m_tblInv->setFocusPolicy(Qt::NoFocus);
+    m_tblInv->horizontalHeader()->setMinimumSectionSize(10);
+    m_tblInv->horizontalHeader()->setDefaultSectionSize(24);
+    m_tblInv->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    m_tblInv->verticalHeader()->setMinimumSectionSize(8);
+    m_tblInv->verticalHeader()->setDefaultSectionSize(13);
+    m_tblInv->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    m_tblInv->setMinimumWidth(300);
+    m_tblInv->setMinimumHeight(324);   // 22 niveaux visibles sans défilement
+    m_tblInv->setStyleSheet(
+        "QTableWidget { background:#0d0d1a; gridline-color:#333; }"
+        "QHeaderView::section { background:#16213e; color:#aaa; border:0; padding:0; font-size:7pt; }"
+        "QTableCornerButton::section { background:#16213e; border:0; }");
+    lInv->addWidget(m_tblInv, 1);
+
+    QHBoxLayout *lInvBtn = new QHBoxLayout;
+    QPushButton *btnFill  = new QPushButton("Tout remplir");
+    QPushButton *btnEmpty = new QPushButton("Tout vider");
+    m_lblInvCount = new QLabel;
+    lInvBtn->addWidget(btnFill);
+    lInvBtn->addWidget(btnEmpty);
+    lInvBtn->addWidget(m_lblInvCount);
+    lInvBtn->addStretch();
+    lInv->addLayout(lInvBtn);
+
+    lCenter->addWidget(gbInv, 3);
+
+    connect(m_tblInv, &QTableWidget::cellClicked, this, &SimWindow::onInventoryCellClicked);
+    connect(btnFill,  &QPushButton::clicked, this, [this](){ m_sim->fillAll(true);  });
+    connect(btnEmpty, &QPushButton::clicked, this, [this](){ m_sim->fillAll(false); });
 
     // ── Panneau injection d'erreur ────────────────────────────────────────
     QGroupBox *gbErr = new QGroupBox("Simulation d'erreurs");
@@ -300,6 +392,21 @@ void SimWindow::onStateChanged()
     m_lblSlot->setText(QString::number(m_sim->dmValue(0)));
     m_lblLevel->setText(QString::number(m_sim->dmValue(5)));
 
+    // Géométrie et station de transfert : l'affichage suit l'état du moteur
+    // (y compris si le PC écrit lui-même DM25 / DM29)
+    {
+        QSignalBlocker b1(m_spStackers);
+        QSignalBlocker b2(m_spLevels);
+        QSignalBlocker b3(m_chkXfer);
+        m_spStackers->setValue(m_sim->stackerCount());
+        m_spLevels->setValue(m_sim->levelsPerStacker());
+        m_chkXfer->setChecked(m_sim->xferPlate());
+    }
+    m_lblCapacity->setText(QString("= %1 positions")
+                               .arg(m_sim->stackerCount() * m_sim->levelsPerStacker()));
+
+    setIndicator(m_lblShovel,   m_sim->shovelPlate(),            "● PLAQUE",  "● VIDE",    "#f0a500","#888888");
+
     int err = m_sim->errorCode();
     m_lblErrCode->setText(err ? QString("%1").arg(err, 5, 10, QChar('0')) : "--");
     m_lblErrCode->setStyleSheet(err ? "color:#ff4444; font-weight:bold;" : "color:#888;");
@@ -354,6 +461,76 @@ void SimWindow::onEnvEditFinished()
     // Solution propre : exposer setDM() dans StorexImulator.
     // Pour l'instant : affichage seulement (le tick de drift va réguler vers la consigne).
     onStateChanged();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Géométrie simulée et station de transfert
+// ─────────────────────────────────────────────────────────────────────────────
+void SimWindow::onGeometryEdited()
+{
+    const int levels   = m_spLevels->value();
+    const int stackers = m_spStackers->value();
+
+    QSettings st("ADRETEK", "LiconicSimulator");
+    st.setValue("geometry/levelsPerStacker", levels);
+    st.setValue("geometry/stackerCount",     stackers);
+
+    m_sim->setGeometry(levels, stackers);
+}
+
+void SimWindow::onXferToggled(bool present)
+{
+    m_sim->setXferPlate(present);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Inventaire : grille cassettes × niveaux
+// ─────────────────────────────────────────────────────────────────────────────
+void SimWindow::onInventoryChanged()
+{
+    const int stackers = m_sim->stackerCount();
+    const int levels   = m_sim->levelsPerStacker();
+
+    // Géométrie modifiée : reconstruire la grille (ligne 0 = niveau le plus haut)
+    if (m_tblInv->rowCount() != levels || m_tblInv->columnCount() != stackers) {
+        m_tblInv->clear();
+        m_tblInv->setRowCount(levels);
+        m_tblInv->setColumnCount(stackers);
+        for (int c = 0; c < stackers; ++c)
+            m_tblInv->setHorizontalHeaderItem(c, new QTableWidgetItem(QString::number(c + 1)));
+        for (int r = 0; r < levels; ++r) {
+            m_tblInv->setVerticalHeaderItem(r, new QTableWidgetItem(QString::number(levels - r)));
+            for (int c = 0; c < stackers; ++c) {
+                QTableWidgetItem *it = new QTableWidgetItem;
+                it->setFlags(Qt::ItemIsEnabled);
+                it->setToolTip(QString("N = %1 : hotel %2 / nest %3")
+                                   .arg(c * levels + (levels - r))
+                                   .arg(c + 1)
+                                   .arg(levels - r));
+                m_tblInv->setItem(r, c, it);
+            }
+        }
+    }
+
+    static const QColor full("#2e86c1");
+    static const QColor empty("#0d0d1a");
+    for (int r = 0; r < levels; ++r) {
+        for (int c = 0; c < stackers; ++c) {
+            if (QTableWidgetItem *it = m_tblInv->item(r, c))
+                it->setBackground(m_sim->isOccupied(c + 1, levels - r) ? full : empty);
+        }
+    }
+
+    m_lblInvCount->setText(QString("%1 / %2 occupées")
+                               .arg(m_sim->occupiedCount())
+                               .arg(stackers * levels));
+}
+
+void SimWindow::onInventoryCellClicked(int row, int column)
+{
+    const int slot  = column + 1;
+    const int level = m_sim->levelsPerStacker() - row;
+    m_sim->setOccupied(slot, level, !m_sim->isOccupied(slot, level));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

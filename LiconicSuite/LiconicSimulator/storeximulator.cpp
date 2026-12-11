@@ -21,6 +21,9 @@ StorexImulator::StorexImulator(QObject *parent)
     , m_serial(new QSerialPort(this))
     , m_commOpen(false)
     , m_opTimer(new QTimer(this))
+    , m_opKind(OpNone)
+    , m_opSlot(0)
+    , m_opLevel(0)
 {
     // ── Initialisation des Data Memories (valeurs par défaut doc V073) ────
     m_dm[0]   = 1;      // slot courant
@@ -33,11 +36,11 @@ StorexImulator::StorexImulator(QObject *parent)
     m_dm[22]  = 42000;  // in-transfer z
     m_dm[23]  = 1925;   // z-pitch
     m_dm[24]  = 42000;  // out-transfer z
-    m_dm[25]  = 22;     // nb niveaux
+    m_dm[25]  = 22;     // nb niveaux par cassette  (réglable : setGeometry)
     m_dm[26]  = 800;    // dz pick/place transfer
     m_dm[27]  = 200;    // BCR z-lift offset
     m_dm[28]  = 800;    // dz out-transfer
-    m_dm[29]  = 2;      // nb stackers
+    m_dm[29]  = 10;      // nb cassettes             (réglable : setGeometry)
     m_dm[38]  = 50;     // carousel rotation speed
     m_dm[39]  = 25;     // shaker speed
     m_dm[80]  = 70;     // left stacker position
@@ -59,9 +62,10 @@ StorexImulator::StorexImulator(QObject *parent)
     m_flags[1800] = 0;  // (réservé)
     m_flags[1801] = 0;  // handling system active
     m_flags[1807] = 0;  // 2nd transfer sensor
-    m_flags[1812] = 0;  // shovel plate sensor
+    m_flags[1812] = 0;  // shovel plate sensor (1 = plaque sur la pelle)
     m_flags[1813] = 0;  // transfer station sensor
     m_flags[1814] = 0;  // error flag
+    m_flags[1815] = 0;  // plate-ready flag (numéro cité dans le texte du manuel)
     m_flags[1900] = 0;  // reset
     m_flags[1901] = 0;  // gate open
     m_flags[1902] = 0;  // gate close / continue
@@ -85,6 +89,9 @@ StorexImulator::StorexImulator(QObject *parent)
     m_serial->setParity(QSerialPort::EvenParity);
     m_serial->setStopBits(QSerialPort::OneStop);
     m_serial->setFlowControl(QSerialPort::NoFlowControl);
+
+    // Inventaire de départ : toutes les positions contiennent une plaque
+    fillAll(true);
 
     connect(m_serial, &QSerialPort::readyRead, this, &StorexImulator::onDataReady);
     m_opTimer->setSingleShot(true);
@@ -186,7 +193,10 @@ QString StorexImulator::processCommand(const QString &raw)
 
         // Initialisation handling
         if (flag == 1801) {
-            if (m_flags[1915] == 0) return "E0"; // occupé
+            if (m_flags[1915] == 0) {            // occupé
+                emit logMessage("[SIM] Activation refusée (E0) : StoreX occupé ou en erreur, faire Reset d'abord", true);
+                return "E0";
+            }
             startOperation(DUR_INIT, "Initialisation handling");
             m_flags[1801] = 1;
             return "OK";
@@ -210,40 +220,63 @@ QString StorexImulator::processCommand(const QString &raw)
             return "OK";
         }
 
-        // Import
+        // Import : station de transfert → cassette
         if (flag == 1904) {
-            if (!m_flags[1801]) return "E0";
-            startOperation(DUR_IMPORT, QString("Import slot=%1 lvl=%2")
-                               .arg(m_dm[0]).arg(m_dm[5]));
+            if (!m_flags[1801]) {
+                emit logMessage("[SIM] Import refusé (E0) : handling non activé, envoyer ST 1801 (Activer)", true);
+                return "E0";
+            }
+            if (!checkStackerAddress()) return "OK";   // erreur 11 / 12 levée
+            beginImport(m_dm[0], m_dm[5], QString("Import hotel=%1 nest=%2")
+                                              .arg(m_dm[0]).arg(m_dm[5]));
             return "OK";
         }
-        // Export
+        // Export : cassette → station de transfert
         if (flag == 1905) {
-            if (!m_flags[1801]) return "E0";
-            startOperation(DUR_EXPORT, QString("Export slot=%1 lvl=%2")
-                               .arg(m_dm[0]).arg(m_dm[5]));
+            if (!m_flags[1801]) {
+                emit logMessage("[SIM] Export refusé (E0) : handling non activé, envoyer ST 1801 (Activer)", true);
+                return "E0";
+            }
+            if (!checkStackerAddress()) return "OK";   // erreur 11 / 12 levée
+            beginExport(m_dm[0], m_dm[5], QString("Export hotel=%1 nest=%2")
+                                              .arg(m_dm[0]).arg(m_dm[5]));
             return "OK";
         }
-        // Set plate to xfer
+        // Set plate to xfer : pelle → station de transfert
         if (flag == 1906) {
-            startOperation(DUR_XFER, "Pose plaque sur station Xfer");
+            if (m_flags[1812] == 0)
+                setError(16, "Set refusé : aucune plaque sur la pelle");
+            else if (m_flags[1813] == 1)
+                setError(13, "Set refusé : station de transfert déjà occupée");
+            else startOperation(DUR_XFER, "Pose plaque sur station Xfer", OpSet);
             return "OK";
         }
-        // Get plate from xfer
+        // Get plate from xfer : station de transfert → pelle
         if (flag == 1907) {
-            startOperation(DUR_XFER, "Prise plaque depuis station Xfer");
+            if (m_flags[1812] == 1)
+                setError(15, "Get refusé : une plaque est déjà sur la pelle");
+            else startOperation(DUR_XFER, "Prise plaque depuis station Xfer", OpGet);
             return "OK";
         }
-        // Pick from stacker
+        // Pick from stacker : cassette → pelle
         if (flag == 1908) {
-            startOperation(DUR_PICK, QString("Pick stacker slot=%1 lvl=%2")
-                               .arg(m_dm[0]).arg(m_dm[5]));
+            if (!checkStackerAddress()) return "OK";   // erreur 11 / 12 levée
+            if (m_flags[1812] == 1)
+                setError(15, "Pick refusé : une plaque est déjà sur la pelle");
+            else startOperation(DUR_PICK, QString("Pick hotel=%1 nest=%2")
+                                    .arg(m_dm[0]).arg(m_dm[5]), OpPick, m_dm[0], m_dm[5]);
             return "OK";
         }
-        // Place to stacker
+        // Place to stacker : pelle → cassette
         if (flag == 1909) {
-            startOperation(DUR_PLACE, QString("Place stacker slot=%1 lvl=%2")
-                               .arg(m_dm[0]).arg(m_dm[5]));
+            if (!checkStackerAddress()) return "OK";   // erreur 11 / 12 levée
+            if (m_flags[1812] == 0)
+                setError(16, "Place refusé : aucune plaque sur la pelle");
+            else if (isOccupied(m_dm[0], m_dm[5]))
+                setError(1, QString("Place refusé : hotel %1 / nest %2 déjà occupé")
+                                .arg(m_dm[0]).arg(m_dm[5]));
+            else startOperation(DUR_PLACE, QString("Place hotel=%1 nest=%2")
+                                    .arg(m_dm[0]).arg(m_dm[5]), OpPlace, m_dm[0], m_dm[5]);
             return "OK";
         }
         // BCR position
@@ -251,13 +284,9 @@ QString StorexImulator::processCommand(const QString &raw)
             startOperation(DUR_BCR, "Positionnement BCR");
             return "OK";
         }
-        // Shovel sensor activate
+        // Shovel sensor activate (unités HT) : le flag 1812 reflète maintenant la
+        // présence réelle d'une plaque sur la pelle, l'activation n'y touche plus
         if (flag == 1911) {
-            m_flags[1812] = 1;  // capteur activé
-            QTimer::singleShot(2000, this, [this](){
-                m_flags[1812] = 0;
-                emit stateChanged();
-            });
             return "OK";
         }
         // Shaker ON
@@ -325,23 +354,32 @@ QString StorexImulator::processCommand(const QString &raw)
         int value = parts[2].toInt(&ok2);
         if (!ok1 || !ok2) return "E1";
 
-        // Validation légère des plages
-        if (dm == 0 && (value < 0 || value > 9))  return "E0"; // slot
-        if (dm == 5 && (value < 0 || value > 200)) return "E0"; // level
+        // Pas de contrôle de plage à l'écriture : un WR répond toujours OK
+        // (manuel §1.2.3). DM0 / DM5 sont comparés à la géométrie (DM29 / DM25)
+        // au moment du mouvement, voir checkStackerAddress().
+        // Le PC modifie lui-même la géométrie : même traitement que depuis l'UI.
+        if (dm == 25)
+            setGeometry(value, stackerCount());
+        else if (dm == 29)
+            setGeometry(levelsPerStacker(), value);
+        else
+            m_dm[dm] = value;
 
-        m_dm[dm] = value;
-
-        // WR DM10 n → short import (+) ou export (-)
-        if (dm == 10) {
-            if (value > 0) {
-                startOperation(DUR_IMPORT, QString("Short Import plaque %1").arg(value));
-            } else if (value < 0) {
-                startOperation(DUR_EXPORT, QString("Short Export plaque %1").arg(-value));
-            }
-        }
-        // WR DM15 n → short export (unsigned)
-        if (dm == 15 && value > 0) {
-            startOperation(DUR_EXPORT, QString("Short Export (unsigned) plaque %1").arg(value));
+        // Commandes courtes (manuel §1.3.4) : plaques numérotées de 1 à DM25 × DM29
+        // WR DM10 n → short import (+) ou export (-) ; WR DM15 n → short export
+        if ((dm == 10 && value != 0) || (dm == 15 && value > 0)) {
+            const bool isImport = (dm == 10 && value > 0);
+            const int  n        = qAbs(value);
+            int slot = 0, level = 0;
+            if (!addressFromPlateNumber(n, slot, level))
+                setError(12, QString("commande courte refusée : plaque %1 hors capacité (1..%2)")
+                                 .arg(n).arg(levelsPerStacker() * stackerCount()));
+            else if (isImport)
+                beginImport(slot, level, QString("Short Import plaque %1 (hotel=%2 nest=%3)")
+                                             .arg(n).arg(slot).arg(level));
+            else
+                beginExport(slot, level, QString("Short Export plaque %1 (hotel=%2 nest=%3)")
+                                             .arg(n).arg(slot).arg(level));
         }
 
         // Synchroniser les valeurs "actual" ≈ "set" pour la simulation
@@ -360,10 +398,14 @@ QString StorexImulator::processCommand(const QString &raw)
 // ─────────────────────────────────────────────────────────────────────────────
 //  Simulation d'opérations mécaniques (ready-bit à 0 pendant la durée)
 // ─────────────────────────────────────────────────────────────────────────────
-void StorexImulator::startOperation(int durationMs, const QString &opName)
+void StorexImulator::startOperation(int durationMs, const QString &opName,
+                                    OpKind kind, int slot, int level)
 {
     m_flags[1915] = 0;   // busy
     m_currentOp   = opName;
+    m_opKind      = kind;
+    m_opSlot      = slot;
+    m_opLevel     = level;
     emit logMessage(QString("[SIM] Début : %1 (%2 ms)").arg(opName).arg(durationMs));
     emit stateChanged();
     m_opTimer->start(durationMs);
@@ -373,6 +415,9 @@ void StorexImulator::onOperationFinished()
 {
     m_flags[1915] = 1;   // ready
     m_flags[1914] = 1;   // plate-ready flag (section 1.3.1)
+
+    applyOperation();    // inventaire, pelle (1812), station de transfert (1813)
+
     emit logMessage(QString("[SIM] Fin : %1 → Ready").arg(m_currentOp));
     m_currentOp.clear();
     emit stateChanged();
@@ -383,11 +428,204 @@ void StorexImulator::onOperationFinished()
 // ─────────────────────────────────────────────────────────────────────────────
 void StorexImulator::injectError(int dm200code)
 {
+    setError(dm200code, "injectée à la main depuis le simulateur");
+}
+
+// Erreur de handling : drapeau 1814 à 1, Ready-Bit bloqué à 0 jusqu'à ST 1900
+void StorexImulator::setError(int code, const QString &reason)
+{
     m_opTimer->stop();
+    m_opKind      = OpNone;     // l'opération en cours n'aboutit pas
     m_flags[1814] = 1;   // error flag
     m_flags[1915] = 0;   // not ready (reste bloqué jusqu'à ST 1900)
-    m_dm[200]     = dm200code;
-    emit logMessage(QString("[SIM] Erreur injectée : DM200 = %1").arg(dm200code, 5, 10, QChar('0')), true);
+    m_dm[200]     = code;
+    // La cause est écrite en clair : le code seul ne suffit pas toujours
+    // (ex. code 1 utilisé ici pour « emplacement occupé », faute de code dédié)
+    QString msg = QString("[SIM] Erreur : DM200 = %1").arg(code, 5, 10, QChar('0'));
+    if (!reason.isEmpty())
+        msg += QString(" – ") + reason;
+    emit logMessage(msg, true);
+    emit stateChanged();
+}
+
+// Vérifie DM0 (cassette) et DM5 (niveau) par rapport à la géométrie simulée.
+// Hors plage : erreur 11 (Stacker Slot Error) ou 12 (Remote Access Level Error).
+bool StorexImulator::checkStackerAddress()
+{
+    const int slot  = m_dm.value(0, 0);
+    const int level = m_dm.value(5, 0);
+    if (slot < 1 || slot > stackerCount()) {
+        setError(11, QString("hotel %1 hors géométrie (1..%2)").arg(slot).arg(stackerCount()));
+        return false;
+    }
+    if (level < 1 || level > levelsPerStacker()) {
+        setError(12, QString("nest %1 hors géométrie (1..%2)").arg(level).arg(levelsPerStacker()));
+        return false;
+    }
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Inventaire : départ et fin des mouvements de plaque
+// ─────────────────────────────────────────────────────────────────────────────
+void StorexImulator::beginImport(int slot, int level, const QString &opName)
+{
+    if (m_flags[1812] == 1) {
+        setError(15, "Import refusé : une plaque est déjà sur la pelle");
+        return;
+    }
+    // Ranger une plaque dans un emplacement occupé est une erreur interne
+    // (manuel §1.4), sans code dédié : code 1, General Handling Error.
+    if (m_flags[1813] == 1 && isOccupied(slot, level)) {
+        setError(1, QString("Import refusé : hotel %1 / nest %2 déjà occupé")
+                        .arg(slot).arg(level));
+        return;
+    }
+    startOperation(DUR_IMPORT, opName, OpImport, slot, level);
+}
+
+void StorexImulator::beginExport(int slot, int level, const QString &opName)
+{
+    if (m_flags[1812] == 1) {
+        setError(15, "Export refusé : une plaque est déjà sur la pelle");
+        return;
+    }
+    if (m_flags[1813] == 1) {            // manuel §1.4, erreur 13
+        setError(13, "Export refusé : station de transfert déjà occupée");
+        return;
+    }
+    startOperation(DUR_EXPORT, opName, OpExport, slot, level);
+}
+
+// Effet de l'opération terminée. Un mouvement sur un emplacement vide (ou une
+// station vide) se déroule normalement mais ne déplace rien, comme sur la
+// machine : c'est au PC de le constater avec les capteurs.
+void StorexImulator::applyOperation()
+{
+    const int  key     = posKey(m_opSlot, m_opLevel);
+    const OpKind kind  = m_opKind;
+    m_opKind = OpNone;
+
+    switch (kind) {
+    case OpImport:
+        if (m_flags[1813] == 1 && !m_occupied.contains(key)) {
+            m_occupied.insert(key);
+            m_flags[1813] = 0;
+            emit inventoryChanged();
+        } else {
+            emit logMessage("[SIM] Import : station de transfert vide, aucune plaque rangée", true);
+        }
+        break;
+    case OpExport:
+        if (m_occupied.remove(key)) {
+            m_flags[1813] = 1;
+            emit inventoryChanged();
+        } else {
+            emit logMessage("[SIM] Export : emplacement vide, aucune plaque sortie", true);
+        }
+        break;
+    case OpPick:
+        if (m_occupied.remove(key)) {
+            m_flags[1812] = 1;
+            emit inventoryChanged();
+        } else {
+            emit logMessage("[SIM] Pick : emplacement vide, la pelle reste vide", true);
+        }
+        break;
+    case OpPlace:
+        m_occupied.insert(key);
+        m_flags[1812] = 0;
+        emit inventoryChanged();
+        break;
+    case OpSet:
+        m_flags[1812] = 0;
+        m_flags[1813] = 1;
+        break;
+    case OpGet:
+        if (m_flags[1813] == 1) {
+            m_flags[1813] = 0;
+            m_flags[1812] = 1;
+        } else {
+            emit logMessage("[SIM] Get : station de transfert vide, la pelle reste vide", true);
+        }
+        break;
+    case OpNone:
+        break;
+    }
+}
+
+// Numéro de plaque des commandes courtes → cassette / niveau (manuel §1.3.4).
+// Mode vertical par défaut ; horizontal si le flag 1604 a été remis à 0.
+bool StorexImulator::addressFromPlateNumber(int n, int &slot, int &level) const
+{
+    const int levels   = levelsPerStacker();
+    const int stackers = stackerCount();
+    if (n < 1 || n > levels * stackers)
+        return false;
+    if (m_flags.value(1604, 1) == 1) {
+        slot  = (n - 1) / levels + 1;
+        level = (n - 1) % levels + 1;
+    } else {
+        level = (n - 1) / stackers + 1;
+        slot  = (n - 1) % stackers + 1;
+    }
+    return true;
+}
+
+bool StorexImulator::isOccupied(int slot, int level) const
+{
+    return m_occupied.contains(posKey(slot, level));
+}
+
+void StorexImulator::setOccupied(int slot, int level, bool occupied)
+{
+    if (slot < 1 || slot > stackerCount() || level < 1 || level > levelsPerStacker())
+        return;
+    if (occupied) m_occupied.insert(posKey(slot, level));
+    else          m_occupied.remove(posKey(slot, level));
+    emit logMessage(QString("[SIM] Inventaire : hotel %1 / nest %2 %3 à la main")
+                        .arg(slot).arg(level).arg(occupied ? "rempli" : "vidé"));
+    emit inventoryChanged();
+}
+
+void StorexImulator::fillAll(bool occupied)
+{
+    m_occupied.clear();
+    if (occupied) {
+        for (int slot = 1; slot <= stackerCount(); ++slot)
+            for (int level = 1; level <= levelsPerStacker(); ++level)
+                m_occupied.insert(posKey(slot, level));
+    }
+    emit logMessage(QString("[SIM] Inventaire : %1").arg(occupied ? "toutes les positions remplies"
+                                                                 : "toutes les positions vidées"));
+    emit inventoryChanged();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Géométrie et station de transfert (pilotées depuis l'UI)
+// ─────────────────────────────────────────────────────────────────────────────
+void StorexImulator::setGeometry(int levelsPerStacker, int stackerCount)
+{
+    const int oldLevels   = m_dm.value(25, 0);
+    const int oldStackers = m_dm.value(29, 0);
+    m_dm[25] = qMax(1, levelsPerStacker);
+    m_dm[29] = qMax(1, stackerCount);
+    emit logMessage(QString("[SIM] Géométrie : %1 hotels × %2 nests = %3 positions (DM29 / DM25)")
+                        .arg(m_dm[29]).arg(m_dm[25]).arg(m_dm[29] * m_dm[25]));
+
+    // Géométrie modifiée : l'inventaire repart plein. Inchangée : on le garde.
+    if (m_dm[25] != oldLevels || m_dm[29] != oldStackers)
+        fillAll(true);
+    else
+        emit inventoryChanged();
+    emit stateChanged();
+}
+
+void StorexImulator::setXferPlate(bool present)
+{
+    m_flags[1813] = present ? 1 : 0;
+    emit logMessage(QString("[SIM] Station de transfert : plaque %1 à la main")
+                        .arg(present ? "posée" : "retirée"));
     emit stateChanged();
 }
 

@@ -5,6 +5,7 @@
 #include <QSerialPort>
 #include <QTimer>
 #include <QMap>
+#include <QSet>
 #include <QString>
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -46,6 +47,25 @@ public:
     int     dmValue(int dm) const{ return m_dm.value(dm, 0); }
     int     flagValue(int f)const{ return m_flags.value(f, 0); }
 
+    // Géométrie simulée : DM25 = niveaux (nests) par cassette,
+    //                      DM29 = nombre de cassettes (hôtels)
+    void    setGeometry(int levelsPerStacker, int stackerCount);
+    int     levelsPerStacker() const { return m_dm.value(25, 22); }
+    int     stackerCount()     const { return m_dm.value(29, 2); }
+
+    // Station de transfert (flag 1813) : permet à l'UI de jouer le robot ou
+    // l'opérateur qui pose / retire la plaque
+    void    setXferPlate(bool present);
+    bool    xferPlate() const    { return m_flags.value(1813, 0) == 1; }
+
+    // Inventaire : positions (cassette, niveau) qui contiennent une plaque.
+    // Un Import / Place remplit la position, un Export / Pick la vide.
+    bool    isOccupied(int slot, int level) const;
+    void    setOccupied(int slot, int level, bool occupied);   // depuis l'UI
+    void    fillAll(bool occupied);                             // depuis l'UI
+    int     occupiedCount() const { return m_occupied.size(); }
+    bool    shovelPlate() const  { return m_flags.value(1812, 0) == 1; }
+
     // Injection manuelle d'erreur depuis l'UI
     void    injectError(int dm200code);
     void    setReady(bool r);
@@ -53,6 +73,7 @@ public:
 signals:
     void    commandReceived(const QString &cmd, const QString &response);
     void    stateChanged();
+    void    inventoryChanged();   // occupation ou géométrie modifiée
     void    logMessage(const QString &msg, bool isError = false);
 
 private slots:
@@ -60,10 +81,21 @@ private slots:
     void    onOperationFinished();
 
 private:
+    // Nature de l'opération en cours : son effet sur l'inventaire, la pelle et
+    // la station de transfert est appliqué à la fin (applyOperation)
+    enum OpKind { OpNone, OpImport, OpExport, OpPick, OpPlace, OpSet, OpGet };
+
     QString processCommand(const QString &cmd);
     void    sendResponse(const QString &resp);
-    void    startOperation(int durationMs, const QString &opName);
-    void    setError(int code);
+    void    startOperation(int durationMs, const QString &opName,
+                           OpKind kind = OpNone, int slot = 0, int level = 0);
+    void    applyOperation();
+    void    beginImport(int slot, int level, const QString &opName);
+    void    beginExport(int slot, int level, const QString &opName);
+    void    setError(int code, const QString &reason = QString());
+    bool    checkStackerAddress();     // erreur 11 / 12 si DM0 / DM5 hors géométrie
+    bool    addressFromPlateNumber(int n, int &slot, int &level) const;
+    static int posKey(int slot, int level) { return slot * 1000 + level; }
 
     // Helpers de parsing
     bool    parseFlag(const QString &token, int &flag);
@@ -82,6 +114,10 @@ private:
     QString             m_currentOp;
 
     QTimer             *m_opTimer;   // simule la durée d'une opération mécanique
+    OpKind              m_opKind;    // opération en cours
+    int                 m_opSlot;    // cassette visée par l'opération en cours
+    int                 m_opLevel;   // niveau visé par l'opération en cours
+    QSet<int>           m_occupied;  // inventaire : clés posKey(cassette, niveau)
 };
 
 #endif // STOREXIMULATOR_H

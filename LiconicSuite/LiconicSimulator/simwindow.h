@@ -12,6 +12,8 @@ class QTextEdit;
 class QSpinBox;
 class QDoubleSpinBox;
 class QProgressBar;
+class QCheckBox;
+class QTableWidget;
 
 class SimWindow : public QMainWindow
 {
@@ -32,6 +34,10 @@ private slots:
     void onClearLog();
     void onEnvEditFinished();
     void onEnvironmentTick();
+    void onGeometryEdited();
+    void onXferToggled(bool present);
+    void onInventoryChanged();
+    void onInventoryCellClicked(int row, int column);
 
 private:
     void buildUi();
@@ -55,6 +61,7 @@ private:
     QLabel *m_lblLevel;
     QLabel *m_lblCurrentOp;
     QLabel *m_lblErrCode;
+    QLabel *m_lblShovel;
 
     // Environnement (affichage)
     QLabel *m_lblTempActual;
@@ -67,6 +74,16 @@ private:
     QDoubleSpinBox *m_dspHum;
     QDoubleSpinBox *m_dspCO2;
     QDoubleSpinBox *m_dspN2;
+
+    // Géométrie simulée (DM29 / DM25) et station de transfert (1813)
+    QSpinBox    *m_spStackers;
+    QSpinBox    *m_spLevels;
+    QLabel      *m_lblCapacity;
+    QCheckBox   *m_chkXfer;
+
+    // Inventaire : une colonne par cassette, niveau 1 en bas
+    QTableWidget *m_tblInv;
+    QLabel       *m_lblInvCount;
 
     // Injection d'erreur
     QSpinBox    *m_spErrCode;

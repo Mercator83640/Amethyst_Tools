@@ -56,15 +56,35 @@ public:
     bool    setLevel(int n);                      // WR DM5 n
     bool    setStepPitch(int p);                  // WR DM23 p
 
+    // Géométrie déclarée par l'automate (sections 1.3.1 / 1.3.3)
+    bool    readMaxLevels(int &levels);           // RD DM25 (niveaux par cassette)
+    // DM29 = nombre de cassettes selon le manuel (§1.3.1), mais un STX220 réel
+    // renvoie 800 : valeur affichée à titre d'information, jamais bloquante.
+    bool    readStackerCount(int &stackers);      // RD DM29
+
+    // Conversion numéro de plaque linéaire N (1..L*C) <-> cassette / niveau.
+    //   cassette = (N - 1) div L + 1      -> WR DM0
+    //   niveau   = (N - 1) mod L + 1      -> WR DM5   (niveau 1 = bas)
+    // L = niveaux par cassette (NbNestPerHotel côté Amethyst), C = nb cassettes.
+    // Même ordre que le « Vertical Mode » de l'automate (section 1.3.4).
+    static bool addressFromIndex(int n, int levelsPerStacker, int stackerCount,
+                                 int &slot, int &level);
+    static int  indexFromAddress(int slot, int level, int levelsPerStacker);
+
     bool    openGate();                           // ST 1901
     bool    closeGate();                          // ST 1902
     bool    terminateAccess();                    // ST 1903
+    // Cycles complets : ST 1904 = station de transfert -> cassette,
+    //                   ST 1905 = cassette -> station de transfert.
+    // Après ST 1905 la plaque est SUR la station, pelle vide : ne pas
+    // enchaîner avec ST 1906 (exemple du manuel, section 1.3.2).
     bool    importPlate();                        // ST 1904
     bool    exportPlate();                        // ST 1905
-    bool    setPlateToXfer();                     // ST 1906
-    bool    getPlateFromXfer();                   // ST 1907
-    bool    pickFromStacker();                    // ST 1908
-    bool    placeToStacker();                     // ST 1909
+    // Mouvements élémentaires (une plaque sur la pelle)
+    bool    setPlateToXfer();                     // ST 1906  pelle -> station
+    bool    getPlateFromXfer();                   // ST 1907  station -> pelle
+    bool    pickFromStacker();                    // ST 1908  cassette -> pelle
+    bool    placeToStacker();                     // ST 1909  pelle -> cassette
     bool    positionForBCR();                     // ST 1910
     bool    activateShovelSensor();               // ST 1911
 
@@ -99,6 +119,7 @@ public:
     bool    readErrorFlag(int &val);              // RD 1814
     bool    readErrorCode(int &code);             // RD DM200
     bool    readPlateReadyFlag(int &val);         // RD 1914
+    static QString handlingErrorText(int code);   // libellé du code DM200
 
     // Accès générique DM
     bool    writeDM(int dm, int value);
@@ -121,6 +142,14 @@ private:
     bool    checkOK(const QString &response);
     bool    checkCC(const QString &response);
     int     parseIntResponse(const QString &response, bool *ok = nullptr);
+
+    // Lit et jette tout ce qui attend en réception. quietMs = 0 : seulement ce
+    // qui est déjà arrivé ; > 0 : attend aussi une réponse en retard.
+    QByteArray drainInput(int quietMs);
+    // RD flag / RD DMn : réponse numérique attendue. Une réponse d'un autre type
+    // (CC, OK, vide) signale un décalage : on resynchronise et on relit une fois.
+    bool    readValue(const QString &cmd, int &value);
+    static bool isPlcError(const QString &response);
 
     QSerialPort *m_serial;
     QString      m_lastResponse;
